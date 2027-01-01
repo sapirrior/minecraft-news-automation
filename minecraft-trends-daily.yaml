@@ -1,0 +1,265 @@
+notch: 1
+name: minecraft-trends-daily
+log: "@data/logs/minecraft-trends-daily.jsonl"
+logMaxMB: 25
+timeoutMs: 120000
+
+nodes:
+  - name: Daily6AM
+    type: schedule
+    params:
+      cron: "0 6 * * *"
+      timezone: "Asia/Kolkata"
+      emitOnStart: false
+
+  - name: FetchGoogleNews
+    type: rssFeedRead
+    timeoutMs: 15000
+    onError: continue
+    params:
+      url: "https://news.google.com/rss/search?q=Minecraft+when:2d&hl=en-US&gl=US&ceid=US:en"
+      limit: 12
+
+  - name: FetchBingNews
+    type: rssFeedRead
+    timeoutMs: 15000
+    onError: continue
+    params:
+      url: "https://www.bing.com/news/search?q=Minecraft&format=rss"
+      limit: 10
+
+  - name: FetchMojangVersions
+    type: httpRequest
+    timeoutMs: 15000
+    onError: continue
+    params:
+      url: "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+      method: GET
+      responseFormat: json
+
+  - name: FetchModrinthTrends
+    type: httpRequest
+    timeoutMs: 15000
+    onError: continue
+    params:
+      url: "https://api.modrinth.com/v2/search?limit=8&index=updated&facets=%5B%5B%22project_type%3Amod%22%5D%5D"
+      method: GET
+      headers:
+        User-Agent: "NotchMinecraftTrends/1.0"
+      responseFormat: json
+
+  - name: MergeResearch
+    type: merge
+    params:
+      inputNames:
+        - google
+        - bing
+        - mojang
+        - modrinth
+      mode: append
+
+  - name: BuildResearchPrompt
+    type: code
+    timeoutMs: 15000
+    params:
+      jsCode: |
+        const seenTitles = new Set();
+        const articles = [];
+        let latestRelease = "unknown";
+        let latestSnapshot = "unknown";
+        const recentVersions = [];
+        const mods = [];
+
+        for (const item of items) {
+          const j = item.json || {};
+
+          // Mojang version manifest response
+          if (j.body && j.body.latest && Array.isArray(j.body.versions)) {
+            latestRelease = j.body.latest.release || "unknown";
+            latestSnapshot = j.body.latest.snapshot || "unknown";
+            for (const v of j.body.versions.slice(0, 5)) {
+              recentVersions.push(`${v.id} (${v.type}, ${String(v.releaseTime || "").slice(0, 10)})`);
+            }
+            continue;
+          }
+
+          // Modrinth API response
+          if (j.body && Array.isArray(j.body.hits)) {
+            for (const h of j.body.hits.slice(0, 8)) {
+              mods.push({
+                title: h.title,
+                slug: h.slug,
+                downloads: h.downloads,
+                description: String(h.description || "").slice(0, 140),
+                url: `https://modrinth.com/mod/${h.slug}`,
+              });
+            }
+            continue;
+          }
+
+          // RSS news items (Google News / Bing News)
+          if (j.title && j.link) {
+            const norm = String(j.title).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 60);
+            if (!seenTitles.has(norm)) {
+              seenTitles.add(norm);
+              articles.push({
+                title: String(j.title).trim(),
+                link: String(j.link).trim(),
+                pubDate: String(j.pubDate || j.isoDate || "").trim(),
+                snippet: String(j.contentSnippet || j.summary || j.description || "")
+                  .replace(/<[^>]+>/g, " ")
+                  .replace(/\s+/g, " ")
+                  .trim()
+                  .slice(0, 220),
+              });
+            }
+          }
+        }
+
+        const istDate = new Intl.DateTimeFormat("en-IN", {
+          timeZone: "Asia/Kolkata",
+          dateStyle: "full",
+        }).format(new Date());
+
+        const dossier = [
+          `Date (IST): ${istDate}`,
+          `Official Mojang Latest Release: ${latestRelease}`,
+          `Official Mojang Latest Snapshot: ${latestSnapshot}`,
+          `Recent Versions: ${recentVersions.join(", ") || "N/A"}`,
+          "",
+          "=== LATEST MINECRAFT NEWS ARTICLES ===",
+          ...articles.slice(0, 18).map((a, idx) =>
+            `${idx + 1}. ${a.title}\n   Published: ${a.pubDate || "recent"}\n   URL: ${a.link}\n   Summary: ${a.snippet || "N/A"}`
+          ),
+          "",
+          "=== TRENDING / RECENTLY UPDATED MODS (MODRINTH) ===",
+          ...mods.map((m, idx) =>
+            `${idx + 1}. ${m.title} (${m.downloads} downloads) - ${m.description} (${m.url})`
+          ),
+        ].join("\n");
+
+        const prompt = [
+          "You are a Minecraft news & community trends analyst.",
+          "Using ONLY the verified research dossier below, write a crisp, engaging daily briefing for a Minecraft Discord community.",
+          "Format rules:",
+          "- Use clean Discord Markdown (bold headings, bullet points, clickable [Title](URL) links where helpful).",
+          "- Include sections: 1) Official Version & Snapshot Status, 2) Top Minecraft News & Updates, 3) Community, Mods & Trends.",
+          "- Deduplicate overlapping stories and highlight what actually matters to players/creators.",
+          "- Keep total length under 3500 characters so it fits cleanly in a Discord embed.",
+          "- Do not invent facts or URLs not present in the dossier.",
+          "",
+          dossier,
+        ].join("\n");
+
+        return [{
+          json: {
+            latestRelease,
+            latestSnapshot,
+            articleCount: articles.length,
+            modCount: mods.length,
+            requestBody: {
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: {
+                temperature: 0.4,
+                maxOutputTokens: 4096,
+              },
+            },
+          },
+        }];
+
+  - name: SummarizeWithAI
+    type: httpRequest
+    timeoutMs: 45000
+    retry:
+      maxTries: 3
+      delayMs: 2000
+    params:
+      url: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+      method: POST
+      headers:
+        Content-Type: application/json
+        x-goog-api-key: "={{ $secrets.gemini.apiKey }}"
+      body: "={{ $json.requestBody }}"
+      responseFormat: json
+
+  - name: FormatDiscordPayload
+    type: code
+    timeoutMs: 10000
+    params:
+      jsCode: |
+        const aiResp = items[0]?.json?.body || {};
+        const rawText =
+          aiResp?.candidates?.[0]?.content?.parts?.[0]?.text ||
+          "Could not generate summary from AI response.";
+
+        const description = rawText.length > 3900
+          ? rawText.slice(0, 3897) + "..."
+          : rawText;
+
+        const istDate = new Intl.DateTimeFormat("en-IN", {
+          timeZone: "Asia/Kolkata",
+          dateStyle: "medium",
+        }).format(new Date());
+
+        return [{
+          json: {
+            content: `☀️ **Daily Minecraft Trends & News** — ${istDate}`,
+            embeds: [
+              {
+                title: "⛏️ Minecraft Daily Briefing",
+                description,
+                color: 5763719,
+                footer: {
+                  text: "Notch Automation • Daily 6:00 AM IST",
+                },
+                timestamp: new Date().toISOString(),
+              },
+            ],
+          },
+        }];
+
+  - name: PostToDiscord
+    type: httpRequest
+    timeoutMs: 20000
+    retry:
+      maxTries: 3
+      delayMs: 1500
+    params:
+      url: "={{ 'https://discord.com/api/v10/channels/' + $secrets.discord.channelId + '/messages' }}"
+      method: POST
+      headers:
+        Authorization: "={{ 'Bot ' + $secrets.discord.botToken }}"
+        Content-Type: application/json
+      body: "={{ $json }}"
+      responseFormat: json
+      retryNonIdempotent: true
+
+connections:
+  - from: Daily6AM
+    to: FetchGoogleNews
+  - from: Daily6AM
+    to: FetchBingNews
+  - from: Daily6AM
+    to: FetchMojangVersions
+  - from: Daily6AM
+    to: FetchModrinthTrends
+  - from: FetchGoogleNews
+    to: MergeResearch
+    toInput: google
+  - from: FetchBingNews
+    to: MergeResearch
+    toInput: bing
+  - from: FetchMojangVersions
+    to: MergeResearch
+    toInput: mojang
+  - from: FetchModrinthTrends
+    to: MergeResearch
+    toInput: modrinth
+  - from: MergeResearch
+    to: BuildResearchPrompt
+  - from: BuildResearchPrompt
+    to: SummarizeWithAI
+  - from: SummarizeWithAI
+    to: FormatDiscordPayload
+  - from: FormatDiscordPayload
+    to: PostToDiscord

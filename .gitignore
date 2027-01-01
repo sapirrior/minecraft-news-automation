@@ -1,0 +1,6 @@
+.DS_Store
+.env
+secrets.yaml
+*.log
+*.jsonl
+node_modules/
